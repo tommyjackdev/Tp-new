@@ -512,7 +512,7 @@ def count_tapsi_licenses() -> int:
         return 0
 
 
-def fetch_all_tapsi_records() -> list:
+def fetch_all_tapsi_records(include_session: bool = True) -> list:
     db = get_redis()
     if not db:
         return []
@@ -528,6 +528,9 @@ def fetch_all_tapsi_records() -> list:
     for raw in _chunked_mget(db, keys, chunk_size=100):
         obj = _safe_parse_json_dict(raw)
         if obj is not None:
+            if not include_session:
+                obj.pop("cookies", None)
+                obj.pop("local_storage", None)
             records.append(obj)
 
     records.sort(key=lambda x: x.get("created_at", ""), reverse=True)
@@ -2466,7 +2469,7 @@ async def check_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def check_all_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
         return
-    records = fetch_all_tapsi_records()
+    records = await asyncio.to_thread(fetch_all_tapsi_records, True)
     if not records:
         await safe_reply_html(update.effective_message, "⚠️ دیتابیس خالی است!")
         return
@@ -2690,8 +2693,8 @@ async def get_license_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     query_str = context.args[0].strip()
     norm_q_phone = normalize_iran_phone(query_str)
-    records = fetch_all_tapsi_records()
-    matched = [
+    records = await asyncio.to_thread(fetch_all_tapsi_records, False)
+    matched_light = [
         r
         for r in records
         if r.get("license_key", "").lower() == query_str.lower()
@@ -2700,11 +2703,17 @@ async def get_license_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         or r.get("partner_code", "").lower() == query_str.lower()
     ]
 
-    if not matched:
+    if not matched_light:
         await safe_reply_html(update.effective_message, f"❌ هیچ رکوردی برای <code>{esc(query_str)}</code> یافت نشد.")
         return
 
-    for item in matched[:5]:
+    matched = []
+    for lm in matched_light[:5]:
+        _, full_raw = find_redis_key_for_license(lm.get("license_key", ""))
+        full_obj = _safe_parse_json_dict(full_raw) if full_raw else None
+        matched.append(full_obj if full_obj else lm)
+
+    for item in matched:
         lic = item.get("license_key", "-")
         phone = item.get("phone_number", "نامشخص")
         created = item.get("created_at", "-")
@@ -3043,8 +3052,8 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data_cb == "tapsi_menu_discounts":
-        await query.answer()
-        records = fetch_all_tapsi_records()
+        await query.answer("⏳ در حال محاسبه آمار تخفیف‌ها...")
+        records = await asyncio.to_thread(fetch_all_tapsi_records, False)
         await safe_edit_html(
             query,
             build_summary_html(records, "چکر و گزارش تخفیف‌های تپسی"),
@@ -3253,7 +3262,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # --- عملیات اسکن تخفیف‌ها ---
     if data_cb == "tapsi_scan_all_discounts":
-        records = fetch_all_tapsi_records()
+        records = await asyncio.to_thread(fetch_all_tapsi_records, True)
         if not records:
             await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
             return
@@ -3290,7 +3299,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             scope = "db"
             action_key = data_cb.replace("tapsi_out_db_", "", 1)
-            target_records = fetch_all_tapsi_records()
+            target_records = await asyncio.to_thread(fetch_all_tapsi_records, False)
             not_found = None
 
         if not target_records:
@@ -3359,7 +3368,41 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit_html(query, get_welcome_text(), reply_markup=kb_tapsi_admin())
         return
 
-    records = await asyncio.to_thread(fetch_all_tapsi_records)
+    if data_cb == "tapsi_partners":
+        await query.answer()
+        partners = await asyncio.to_thread(fetch_all_partners)
+        lines = [
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "👥 <b>مدیریت مجوز و سهمیه همکاران تپسی</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━\n",
+        ]
+        if not partners:
+            lines.append("هنوز هیچ کد اشتراکی نساخته‌اید.\n")
+        else:
+            for idx, p in enumerate(partners, start=1):
+                status_icon = "🟢 فعال" if p.get("active", True) else "🔴 مسدود"
+                used = int(p.get("used", 0))
+                limit = int(p.get("limit", 0))
+                rem = max(0, limit - used)
+                lines.append(
+                    f"{idx}. 👤 <b>{esc(p.get('name'))}</b> (<code>{esc(p.get('code'))}</code>)\n"
+                    f"   ├ وضعیت: {status_icon}\n"
+                    f"   └ مصرف‌شده: <code>{used} / {limit}</code> (باقی‌مانده: <code>{rem}</code>)\n"
+                )
+
+        lines.append("📌 <b>دستورات مدیریت مجوزها:</b>")
+        lines.append("➕ ساخت مجوز جدید: <code>/add_user Ali 50</code>")
+        lines.append("🔄 تغییر سقف سهمیه: <code>/set_limit SUB-XXXXXX 100</code>")
+        lines.append("♻️ صفر کردن مصرف: <code>/reset_used SUB-XXXXXX</code>")
+        lines.append("🚫 مسدود کردن: <code>/block_user SUB-XXXXXX</code>")
+        lines.append("🟢 رفع مسدودیت: <code>/unblock_user SUB-XXXXXX</code>")
+        lines.append("🗑 حذف کد: <code>/del_user SUB-XXXXXX</code>")
+
+        await safe_edit_html(query, "\n".join(lines), reply_markup=kb_back_to_main())
+        return
+
+    need_session = data_cb in ("tapsi_extract", "tapsi_export_json")
+    records = await asyncio.to_thread(fetch_all_tapsi_records, need_session)
 
     if data_cb == "tapsi_stats":
         await query.answer()
