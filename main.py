@@ -46,6 +46,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # --- متغیرهای محیطی (پشتیبانی از هر دو نام متغیر در Railway) ---
 TELEGRAM_BOT_TOKEN = (
@@ -496,6 +498,18 @@ def extract_queries_from_input(raw_text: str) -> list:
                 seen.add(token)
                 found.append(token)
     return found
+
+
+def count_tapsi_licenses() -> int:
+    """شمارش سریع تعداد لایسنس‌ها بدون بارگذاری کوکی‌ها و LocalStorage در رم."""
+    db = get_redis()
+    if not db:
+        return 0
+    try:
+        return sum(1 for _ in db.scan_iter(match=f"{REDIS_PREFIX}*", count=500))
+    except Exception as e:
+        logger.error(f"Error counting tapsi licenses: {e}")
+        return 0
 
 
 def fetch_all_tapsi_records() -> list:
@@ -1998,16 +2012,10 @@ def is_admin(user_id: int) -> bool:
 
 def get_welcome_text() -> str:
     db = get_redis()
-    records = fetch_all_tapsi_records()
+    total_licenses = count_tapsi_licenses()
     partners = fetch_all_partners()
     active_partners = sum(1 for p in partners if p.get("active", True))
     proxy_cfg = get_proxy_config()
-    with_discounts = sum(
-        1 for r in records if safe_int((r.get("discounts_info") or {}).get("total_discounts"), 0) > 0
-    )
-    total_discounts = sum(
-        safe_int((r.get("discounts_info") or {}).get("total_discounts"), 0) for r in records
-    )
     db_badge = "🟢 متصل" if db else "🔴 قطع (متغیر REDIS_URL را بررسی کنید)"
     p_badge = (
         f"🟢 فعال ({len(proxy_cfg.get('proxies', []))} پروکسی | {'چرخشی' if proxy_cfg.get('mode') == 'rotate' else 'تک'})"
@@ -2020,8 +2028,7 @@ def get_welcome_text() -> str:
         "━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"📡 دیتابیس ردیس: <b>{esc(db_badge)}</b>\n"
         f"🛡 پروکسی چکر تخفیف: <b>{esc(p_badge)}</b>\n"
-        f"🗄 مجموع لایسنس‌های ثبت‌شده: <code>{len(records)}</code>\n"
-        f"🎁 اکانت‌های تخفیف‌دار: <code>{with_discounts}</code> (<code>{total_discounts}</code> کد فعال)\n"
+        f"🗄 مجموع لایسنس‌های ثبت‌شده: <code>{total_licenses}</code>\n"
         f"👥 کدهای اشتراک همکاران: <code>{len(partners)}</code> (فعال: <code>{active_partners}</code>)\n\n"
         "از منوی زیر بخش مورد نظر خود را انتخاب کنید:"
     )
@@ -2969,7 +2976,7 @@ async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TY
         )
         try:
             res = await asyncio.to_thread(restore_redis_backup_from_json, raw_text)
-            total_lics = len(fetch_all_tapsi_records())
+            total_lics = await asyncio.to_thread(count_tapsi_licenses)
             total_partners = len(fetch_all_partners())
             mode_fa = "بکاپ کامل ردیس (Key/TTL/Data)" if res["mode"] == "redis_dump" else "لیست لایسنس‌ها"
             report = (
@@ -3047,12 +3054,12 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data_cb == "tapsi_menu_database":
         await query.answer()
-        records = fetch_all_tapsi_records()
+        total_lics = await asyncio.to_thread(count_tapsi_licenses)
         text = (
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "📂 <b>دیتابیس و خروجی‌های نشست تپسی</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"🗄 کل لایسنس‌های موجود: <code>{len(records)}</code>\n"
+            f"🗄 کل لایسنس‌های موجود: <code>{total_lics}</code>\n"
             "نوع گزارش یا عملیات مورد نظر را انتخاب کنید:"
         )
         await safe_edit_html(query, text, reply_markup=kb_database_menu())
@@ -3294,7 +3301,65 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # --- سایر عملیات‌های اصلی دیتابیس و سهمیه ---
-    records = fetch_all_tapsi_records()
+    if data_cb == "tapsi_help":
+        await query.answer()
+        help_text = (
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "🔍 <b>راهنمای دستورات مدیریتی و چکر تخفیف تپسی</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "🎟 <b>چکر تخفیف و پروکسی:</b>\n"
+            "• بررسی تکی/لیستی: <code>/check TAPSI-XXXX-XXXX</code>\n"
+            "• اسکن کل دیتابیس: <code>/check_all</code>\n"
+            "• توقف اسکن فعال: <code>/stop_scan</code>\n"
+            "• تنظیمات پروکسی: <code>/proxy</code> | <code>/test_proxy</code>\n"
+            "• ثبت سریع پروکسی: <code>/set_proxy ip:port</code> | <code>/proxy_off</code>\n"
+            "• مشاهده لاگ درخواست‌ها: <code>/logs</code>\n\n"
+            "👥 <b>مدیریت مجوز همکاران:</b>\n"
+            "• ساخت مجوز: <code>/add_user Ali 50</code>\n"
+            "• تغییر سقف: <code>/set_limit SUB-XXXXXX 120</code>\n"
+            "• ریست مصرف: <code>/reset_used SUB-XXXXXX</code>\n"
+            "• مسدود / رفع مسدودیت: <code>/block_user</code> | <code>/unblock_user</code>\n"
+            "• حذف کد همکار: <code>/del_user SUB-XXXXXX</code>\n\n"
+            "🔍 <b>مدیریت لایسنس‌ها:</b>\n"
+            "• جستجو: <code>/get TAPSI-XXXX-XXXX</code> یا <code>/get 0912...</code>\n"
+            "• حذف لایسنس: <code>/delete TAPSI-XXXX-XXXX</code>\n\n"
+            "📦 <b>بکاپ و بازیابی دیتابیس:</b>\n"
+            "• ارسال بکاپ دستی: <code>/backup</code>\n"
+            "• تنظیم کانال بکاپ: <code>/set_backup_channel -100...</code>\n"
+            "• لینک آپلود فایل حجیم: <code>/restore_link</code>\n"
+            "• بازیابی دیتابیس: ارسال مستقیم فایل <code>.json / .zip</code> به ربات"
+        )
+        await safe_edit_html(query, help_text, reply_markup=kb_back_to_main())
+        return
+
+    if data_cb == "tapsi_clear_confirm":
+        await query.answer()
+        total_lics = await asyncio.to_thread(count_tapsi_licenses)
+        confirm_kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ بله، کل لایسنس‌ها پاک شوند", callback_data="tapsi_clear_execute"),
+                InlineKeyboardButton("❌ انصراف", callback_data="tapsi_menu_database"),
+            ]
+        ])
+        await safe_edit_html(
+            query,
+            "⚠️ <b>هشدار جدی:</b>\n\n"
+            f"آیا از حذف تمامی <code>{total_lics}</code> لایسنس ذخیره‌شده در دیتابیس تپسی اطمینان دارید؟\n"
+            "<i>(کدهای اشتراک همکاران حذف نخواهند شد.)</i>",
+            reply_markup=confirm_kb,
+        )
+        return
+
+    if data_cb == "tapsi_clear_execute":
+        keys = list(db.scan_iter(match=f"{REDIS_PREFIX}*", count=500))
+        deleted_count = 0
+        for i in range(0, len(keys), 500):
+            deleted_count += db.delete(*keys[i : i + 500])
+        await query.answer(f"✅ {deleted_count} لایسنس حذف شد.", show_alert=True)
+        await safe_edit_html(query, get_welcome_text(), reply_markup=kb_tapsi_admin())
+        return
+
+    records = await asyncio.to_thread(fetch_all_tapsi_records)
 
     if data_cb == "tapsi_stats":
         await query.answer()
@@ -3915,7 +3980,7 @@ async def api_restore_upload(request: Request, token: str = "", filename: str = 
     try:
         raw_text = await asyncio.to_thread(extract_json_text_from_bytes, raw_bytes, filename)
         res = await asyncio.to_thread(restore_redis_backup_from_json, raw_text)
-        total_lics = await asyncio.to_thread(lambda: len(fetch_all_tapsi_records()))
+        total_lics = await asyncio.to_thread(count_tapsi_licenses)
         return JSONResponse(content={
             "success": True,
             "mode": res["mode"],
